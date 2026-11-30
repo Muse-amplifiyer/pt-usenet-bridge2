@@ -65,16 +65,76 @@ canonical sources, verified 2026-11-29:
 Coverage will still be patchy for tube-only, JAV, amateur and older
 material. That is a property of adult metadata, not of this build.
 
-### Alternative catalog route (unverified, listed for the v1 test to settle)
+### The catalog route, decided 2026-11-30: Althub as the catalog
 
-**Indexer-as-catalog:** list Althub XXX releases directly as
-catalogs (Newznab category 6000 is the XXX category cited in the
-earlier thread — re-confirm the category number live before
-building). This only lists what actually exists as a release, so
-everything listed is playable by construction — but it has no
-performer/studio/poster metadata unless TPDB is layered on top for
-the meta call. Decide between TPDB-catalog vs Althub-catalog after
-the v1 test shows how well Althub's titles match TPDB's.
+The catalog is built from **Althub itself** (`t=search`, `cat=6000` =
+XXX, `limit=100`, `offset` for pages — Newznab's standard search
+params). Everything listed exists as an NZB, so everything listed is
+playable by construction. No PornTube, no TPDB needed for the core;
+TPDB is an optional later layer for posters only.
+
+**Why this runs on the Oracle VPS, not the Worker:** Althub limits
+each key to 2 IP addresses at once and a Worker egresses from a
+rotating pool, so the Worker gets refused. The VPS has one static
+public IP = one Althub slot, permanently. Same box runs the bridge
+search and the catalogs.
+
+**IDs:** `althub:<guid>` — Althub's release GUID from the search
+result. The stream handler then fetches that exact NZB with
+`t=get&id=<guid>` — no title search, no guessing. That is the big
+reliability win over the v1 bridge.
+
+**Catalogs (3, one addon):**
+1. **Latest** — no query, `cat=6000`, newest first. Stremio `skip`
+   maps to Althub `offset` (100 per page). This is the "browse
+   everything" list.
+2. **Studios** — a `genre` dropdown. Stremio genres are a fixed list
+   declared in the manifest, and the manifest must stay under 8KB,
+   so this is the top ~30–50 studios, learned from Althub results
+   (seeded with the big ones, refreshed on the VPS). Picking one runs
+   `q=<studio> cat=6000`.
+3. **Search** — a search-only catalog (`search` extra, `isRequired:
+   true`, so it stays out of Discover). The user types a performer,
+   a studio, or a title; the addon runs `q=<text> cat=6000`.
+
+**Performer vs studio — where each comes from:**
+- **Studio** = first token of the release filename (e.g.
+  `HouseHumpers`). Reliable — the studio is almost always first.
+- **Performer** = name tokens in the filename between the date and
+  the scene title (e.g. `Lulu Chu`, `Liora Vane`), parsed with the
+  same cleaner the v1 bridge already has. Best-effort only: some
+  releases name no performer, JAV/compilations/amateur use different
+  conventions, stage names have variants. So performers are NOT a
+  fixed catalog list — there are thousands of them and the manifest
+  caps at 8KB. The performer path is Search (type "Lulu Chu" →
+  her scenes), plus the meta page lists performers as cast, and
+  tapping one in Stremio runs that same search.
+- **Posters:** Althub provides none, so items show title text with
+  studio/date/size in the description. TPDB could add posters later
+  (phase 2), looked up by title/performers.
+
+**Meta:** per item, the NZB title parsed into studio, performers,
+date, scene title, size. No TPDB call needed for the core.
+
+**Streams:** from the catalog item, `t=get` the NZB, parse its
+files, `fileIdx` of the largest video file (same as v1.1), `servers`
+from the VPS env or NuVio's own NNTP.
+
+**Scale, honestly:** "all" means everything Althub has under XXX,
+browsable and searchable — not one literal list of 100,000 items.
+Stremio pages 100 at a time and Newznab `offset` has practical caps
+(indexers typically stop deep paging somewhere in the low thousands;
+Althub's exact cap is unproven — verify live). Latest + Search +
+Studio-genre covers real use; nobody scrolls to item 50,000.
+
+**Build order:**
+1. Oracle VPS up (static IP, takes 1 Althub slot).
+2. Move the v1 bridge search onto the VPS to prove Althub answers
+   from a fixed IP (re-test the HouseHumpers item).
+3. Add the 3 catalog handlers + meta handler.
+4. Test: Latest browse, a studio genre, a performer search
+   ("Lulu Chu").
+5. Posters via TPDB later, only if wanted.
 
 ## Streams — both sources, in parallel
 
