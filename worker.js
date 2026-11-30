@@ -223,7 +223,17 @@ async function handleStream(env, videoId, diag) {
         try { await cache.put(url, toCache.clone()); } catch {}
         res = toCache;
       }
-      let items = parseNewznabXml(await res.text())
+      const xmlText = await res.text();
+      // Newznab answers errors as HTTP 200 with an <error> element and no
+      // <item>s — e.g. a bad/typo'd key looks exactly like "0 items" unless
+      // you read the error. Surface it in the debug output.
+      const errTag = xmlText.match(/<error[^>]*>/i);
+      if (errTag && diag && !diag.althubError) {
+        const code = (errTag[0].match(/code="([^"]*)"/i) || [])[1] || '?';
+        const desc = (errTag[0].match(/description="([^"]*)"/i) || [])[1] || '';
+        diag.althubError = code + ': ' + desc;
+      }
+      let items = parseNewznabXml(xmlText)
         .filter(it => !seen.has(it.nzbUrl) && seen.add(it.nzbUrl));
       if (diag) diag.perQuery[q] = items.length;
       if (diag) diag.itemsFound = (diag.itemsFound || 0) + items.length;
@@ -289,6 +299,32 @@ export default {
     }
     const streamMatch = url.pathname.match(/^\/stream\/movie\/(.+)\.json$/);
     const debugMatch = url.pathname.match(/^\/debug\/movie\/(.+)\.json$/);
+    if (url.pathname === '/debug/search') {
+      // Raw Althub search test, no Porn Tube involved: answers whether
+      // Althub returns anything at all for a word, e.g. ?q=Dune vs
+      // ?q=HouseHumpers. Output has no secrets (titles only).
+      const q = url.searchParams.get('q') || '';
+      const althubUrl = String(env.ALTHUB_URL || DEFAULT_ALTHUB_URL).replace(/\/$/, '');
+      const out = { q, hasAlthubKey: !!env.ALTHUB_API_KEY, tries: [] };
+      for (const cat of ['6000', '']) {
+        try {
+          const u = `${althubUrl}?t=search&q=${encodeURIComponent(q)}${cat ? '&cat=' + cat : ''}&apikey=${encodeURIComponent(env.ALTHUB_API_KEY || '')}&limit=10`;
+          const r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
+          const t = await r.text();
+          const errTag = t.match(/<error[^>]*>/i);
+          const items = parseNewznabXml(t);
+          out.tries.push({
+            cat: cat || '(none)', status: r.status,
+            error: errTag ? ((errTag[0].match(/code="([^"]*)"/i) || [])[1] || '?') + ': ' + ((errTag[0].match(/description="([^"]*)"/i) || [])[1] || '') : null,
+            count: items.length,
+            titles: items.slice(0, 5).map(i => i.title),
+          });
+        } catch (e) {
+          out.tries.push({ cat: cat || '(none)', error: 'fetch threw: ' + String(e && e.message || e) });
+        }
+      }
+      return new Response(JSON.stringify(out, null, 2), { headers: cors });
+    }
     if (debugMatch) {
       // No secrets in this output: only booleans, counts and statuses.
       const diag = { id: decodeURIComponent(debugMatch[1]), hasNntpServer: !!env.NNTP_SERVER, notes: [] };
