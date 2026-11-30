@@ -4,8 +4,14 @@
 // for them. This addon accepts pt:/porndb: IDs, fetches the Porn Tube meta
 // (whose `name` is the release filename), cleans it to searchable queries,
 // searches Althub (Newznab t=search&q=...) and returns standard Stremio
-// NZB streams ({ nzbUrl, servers, fileMustInclude }) that Stremio v5 /
-// NuVio's on-device Usenet engine can play.
+// NZB streams ({ nzbUrl, servers, fileIdx }) that Stremio v5 /
+// NuVio's on-device Usenet engine can play. The stream shape deliberately
+// mirrors AIOStreams' own NZB streams (builtins/base/debrid.ts):
+// fileIdx = index of the largest video file inside the NZB, resolved by
+// fetching and parsing the NZB here. v1.0 sent fileMustInclude as a regex
+// string instead — AIOStreams never emits that field, and stremio-core
+// types it as a list of strings, so NuVio dropped those streams after
+// listing them (flash, then gone). v1.1 fixes that.
 //
 // YOUR SECRETS GO IN THE WORKER DASHBOARD (Settings > Variables), NEVER in
 // this file and never sent to Muse:
@@ -24,7 +30,51 @@
 //   https://<your-worker-name>.<your-subdomain>.workers.dev/manifest.json
 
 const DEFAULT_ALTHUB_URL = 'https://api.althub.co.za/api';
-const VIDEO_EXT = '/\\.(mkv|mp4|avi|m2ts|ts|wmv|mov)$/i';
+const VIDEO_EXTS = ['mkv', 'mp4', 'avi', 'm2ts', 'ts', 'wmv', 'mov'];
+const VIDEO_EXT_RE = /\.(mkv|mp4|avi|m2ts|ts|wmv|mov)$/i;
+
+// Parse an NZB document: list its files with their (decoded) names and
+// total segment bytes, in document order. The streaming server picks the
+// file by index (fileIdx), so the index here must be the file's position
+// in the NZB — the same thing AIOStreams does for its own NZB streams.
+function parseNzbFiles(xml) {
+  const files = [];
+  const fileRe = /<file[^>]*subject="([^"]*)"[^>]*>([\s\S]*?)<\/file>/gi;
+  let m;
+  while ((m = fileRe.exec(xml))) {
+    const subject = unescapeXml(m[1]);
+    const body = m[2];
+    let bytes = 0;
+    const segRe = /<segment[^>]*bytes="(\d+)"[^>]*>/gi;
+    let s;
+    while ((s = segRe.exec(body))) bytes += Number(s[1]);
+    // Filename is usually the quoted name, else the first token ending
+    // in a video extension, else the subject's first token.
+    const quoted = subject.match(/"([^"]+)"/);
+    const extTok = subject.match(/([^\s"]+\.(?:mkv|mp4|avi|m2ts|ts|wmv|mov))/i);
+    const name = (quoted && quoted[1]) || (extTok && extTok[1]) || subject.split(/\s+/)[0] || subject;
+    files.push({ name: name.trim(), bytes });
+  }
+  return files;
+}
+
+// Largest video file in the NZB, as { index, name, size } — or null if
+// the NZB can't be fetched/parsed. Callers fall back to no fileIdx
+// (largest file) rather than dropping the stream.
+async function resolveNzbFile(nzbUrl) {
+  try {
+    const res = await fetch(nzbUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
+    if (!res.ok) return null;
+    const files = parseNzbFiles(await res.text());
+    let best = null;
+    files.forEach((f, i) => {
+      if (VIDEO_EXT_RE.test(f.name) && (!best || f.bytes > best.size)) {
+        best = { index: i, name: f.name, size: f.bytes };
+      }
+    });
+    return best;
+  } catch { return null; }
+}
 
 // Tokens stripped from the END of a release filename, repeatedly.
 const TRAILING_JUNK = /^(xxx|prt|hevc|h\.?265|x265|x264|avc|h\.?264|1080p|720p|2160p|4k|web-?dl|webrip|blu-?ray|hdr|dolby|dts|aac|ac3|10bit|8bit|proper|repack)$/i;
@@ -156,15 +206,24 @@ async function handleStream(env, videoId) {
     } catch { /* try next query */ }
   }
 
-  const streams = found.slice(0, maxResults).map(it => {
+  // Resolve the video file inside each NZB (AIOStreams' own format:
+  // fileIdx, not fileMustInclude — see header note). Done in parallel;
+  // a failed resolve just omits fileIdx for that stream.
+  const chosen = found.slice(0, maxResults);
+  const resolved = await Promise.all(chosen.map(it => resolveNzbFile(it.nzbUrl)));
+  const streams = chosen.map((it, i) => {
     const res = resolutionOf(it.title);
+    const file = resolved[i];
     const stream = {
       name: `PT Usenet${res ? ' ' + res : ''}`,
       title: `${it.title}${it.size ? '\n📦 ' + fmtSize(it.size) : ''}${it.pubDate ? '\n📅 ' + it.pubDate : ''}`,
       description: `${it.title}${it.size ? '\n📦 ' + fmtSize(it.size) : ''}`,
       nzbUrl: it.nzbUrl,
-      fileMustInclude: VIDEO_EXT,
     };
+    if (file) {
+      stream.fileIdx = file.index;
+      stream.behaviorHints = { filename: file.name, videoSize: file.size };
+    }
     if (servers) stream.servers = servers;
     return stream;
   });
@@ -203,4 +262,4 @@ export default {
 };
 
 // Exported for local testing only (not used by Workers).
-export { cleanTitle, parseNewznabXml };
+export { cleanTitle, parseNewznabXml, parseNzbFiles };
