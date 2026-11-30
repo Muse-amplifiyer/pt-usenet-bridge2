@@ -1,3 +1,13 @@
 name = "pt-usenet-bridge"
 main = "worker.js"
 compatibility_date = "2026-11-29"
+
+# IMPORTANT: without this, every `wrangler deploy` (including the
+# automatic deploy Workers Builds runs on each push to main) deletes
+# every plain-text variable set in the dashboard, because Wrangler
+# treats this file as the source of truth for vars and ours lists
+# none. keep_vars = true stops that. Secrets are never deleted by a
+# deploy either way, so the keys should live as Secrets in the
+# dashboard (Settings > Variables > Add secret), never as plain vars
+# and never in this file.
+keep_vars = true
