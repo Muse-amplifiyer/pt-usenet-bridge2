@@ -188,13 +188,30 @@ async function handleStream(env, videoId, diag) {
   // A "~1 req / 10 min or risk an IP ban" frequency rule is UNVERIFIED —
   // reviews only say hitting the API too often can get an IP banned for a
   // while. The limits below are cautious insurance either way. So:
-  // - at most 2 queries per click, first (most specific) first, stop at first hits
+  // - try the cleaned queries in order, most specific first, stop at first hits
+  // - then a studio-only fallback query, kept only if its items actually
+  //   match the scene title (scored below) — a bare studio word alone
+  //   would otherwise return the wrong scene
+  // - every search sends cat=6000 (XXX): some indexers leave adult out of
+  //   an uncategorised search, and Porn Tube items are all adult anyway
   // - cache Althub responses for 1h in the Worker cache so re-clicks cost 0 hits
   // - on 429, STOP immediately and return empty — retrying makes the ban worse.
+  // Worst case per click is 5 API calls; Premium is unlimited, Free is
+  // 100/day, so ~20 fresh title clicks/day on Free before the cap.
   const cache = caches.default;
-  for (const q of queries.slice(0, 2)) {
+  const studio = (queries[0] || '').split(' ')[0] || '';
+  const titleTailWords = (queries[queries.length - 1] || '').split(' ').filter(Boolean);
+  const mustWords = [...new Set([studio.toLowerCase(), ...titleTailWords.map(w => w.toLowerCase())])].filter(w => w.length >= 2);
+  const scoreItem = (title) => {
+    const norm = ' ' + String(title || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ') + ' ';
+    return mustWords.reduce((n, w) => n + (norm.includes(' ' + w + ' ') ? 1 : 0), 0);
+  };
+  const allQueries = [...queries];
+  if (studio && !allQueries.includes(studio)) allQueries.push(studio);
+  if (diag) diag.perQuery = {};
+  for (const q of allQueries) {
     try {
-      const url = `${althubUrl}?t=search&q=${encodeURIComponent(q)}&apikey=${encodeURIComponent(env.ALTHUB_API_KEY)}&limit=50`;
+      const url = `${althubUrl}?t=search&q=${encodeURIComponent(q)}&cat=6000&apikey=${encodeURIComponent(env.ALTHUB_API_KEY)}&limit=50`;
       let res = await cache.match(url);
       if (!res) {
         res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
@@ -206,10 +223,19 @@ async function handleStream(env, videoId, diag) {
         try { await cache.put(url, toCache.clone()); } catch {}
         res = toCache;
       }
-      const items = parseNewznabXml(await res.text())
+      let items = parseNewznabXml(await res.text())
         .filter(it => !seen.has(it.nzbUrl) && seen.add(it.nzbUrl));
+      if (diag) diag.perQuery[q] = items.length;
       if (diag) diag.itemsFound = (diag.itemsFound || 0) + items.length;
-      if (items.length) { found = items; break; }
+      // Studio-only fallback: only keep items that actually match the
+      // scene title, otherwise it returns the wrong HouseHumpers scene.
+      if (q === studio) items = items.filter(it => scoreItem(it.title) >= 2);
+      if (items.length) {
+        // Best title match first, not just indexer order.
+        found = items.map(it => ({ it, s: scoreItem(it.title) }))
+          .sort((a, b) => b.s - a.s).map(x => x.it);
+        break;
+      }
     } catch { /* try next query */ }
   }
 
@@ -238,7 +264,7 @@ async function handleStream(env, videoId, diag) {
     diag.streamsReturned = streams.length;
     diag.streamsWithFileIdx = streams.filter(s => s.fileIdx !== undefined).length;
     diag.streamsWithServers = streams.filter(s => s.servers).length;
-    if (!streams.length) diag.notes.push('Althub search returned no items for either query (title not indexed under these queries?)');
+    if (!streams.length) diag.notes.push('Althub search returned no items for any query (title may not be indexed, or not under these words — try another/older item)');
   }
   return { streams };
 }
