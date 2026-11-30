@@ -155,10 +155,11 @@ function fmtSize(bytes) {
   return gb >= 1 ? gb.toFixed(1) + ' GB' : Math.round(bytes / 1e6) + ' MB';
 }
 
-async function handleStream(env, videoId) {
+async function handleStream(env, videoId, diag) {
   const id = decodeURIComponent(videoId);
-  if (!/^pt:/i.test(id) && !/^porndb:/i.test(id)) return { streams: [] };
-  if (!env.ALTHUB_API_KEY || !env.PORNTUBE_BASE) return { streams: [] };
+  if (!/^pt:/i.test(id) && !/^porndb:/i.test(id)) { if (diag) diag.notes.push('id is not pt:/porndb:'); return { streams: [] }; }
+  if (diag) { diag.hasAlthubKey = !!env.ALTHUB_API_KEY; diag.hasPorntubeBase = !!env.PORNTUBE_BASE; }
+  if (!env.ALTHUB_API_KEY || !env.PORNTUBE_BASE) { if (diag) diag.notes.push('missing ALTHUB_API_KEY or PORNTUBE_BASE variable'); return { streams: [] }; }
 
   // 1. Porn Tube meta — its `name` IS the release filename.
   let releaseName = '';
@@ -167,14 +168,17 @@ async function handleStream(env, videoId) {
       `${String(env.PORNTUBE_BASE).replace(/\/$/, '')}/meta/movie/${encodeURIComponent(id)}.json`,
       { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } }
     );
-    if (!metaRes.ok) return { streams: [] };
+    if (!metaRes.ok) { if (diag) diag.notes.push('PornTube meta fetch failed: HTTP ' + metaRes.status + ' (PORNTUBE_BASE is probably wrong — needs the full prefix before /manifest.json)'); return { streams: [] }; }
     const meta = await metaRes.json();
     releaseName = meta?.meta?.name || meta?.meta?.title || '';
-  } catch { return { streams: [] }; }
-  if (!releaseName) return { streams: [] };
+    if (diag) diag.metaOk = true;
+  } catch { if (diag) diag.notes.push('PornTube meta fetch threw (network/DNS)'); return { streams: [] }; }
+  if (!releaseName) { if (diag) diag.notes.push('PornTube meta had no name/title'); return { streams: [] }; }
+  if (diag) diag.releaseName = releaseName;
 
   // 2. Clean filename -> query candidates, try in order, stop at first hits.
   const queries = cleanTitle(releaseName);
+  if (diag) diag.queries = queries;
   const althubUrl = String(env.ALTHUB_URL || DEFAULT_ALTHUB_URL).replace(/\/$/, '');
   const maxResults = Number(env.MAX_RESULTS || 5);
   const servers = env.NNTP_SERVER ? [String(env.NNTP_SERVER).trim()] : undefined;
@@ -194,7 +198,9 @@ async function handleStream(env, videoId) {
       let res = await cache.match(url);
       if (!res) {
         res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
-        if (res.status === 429) return { streams: [] };
+        if (diag) diag.althubStatus = diag.althubStatus || {};
+        if (diag) diag.althubStatus[q] = res.status;
+        if (res.status === 429) { if (diag) diag.notes.push('Althub returned 429 (rate limited)'); return { streams: [] }; }
         if (!res.ok) continue;
         const toCache = new Response(await res.clone().text(), { headers: { 'Content-Type': 'application/xml', 'Cache-Control': 'max-age=3600' } });
         try { await cache.put(url, toCache.clone()); } catch {}
@@ -202,6 +208,7 @@ async function handleStream(env, videoId) {
       }
       const items = parseNewznabXml(await res.text())
         .filter(it => !seen.has(it.nzbUrl) && seen.add(it.nzbUrl));
+      if (diag) diag.itemsFound = (diag.itemsFound || 0) + items.length;
       if (items.length) { found = items; break; }
     } catch { /* try next query */ }
   }
@@ -227,6 +234,12 @@ async function handleStream(env, videoId) {
     if (servers) stream.servers = servers;
     return stream;
   });
+  if (diag) {
+    diag.streamsReturned = streams.length;
+    diag.streamsWithFileIdx = streams.filter(s => s.fileIdx !== undefined).length;
+    diag.streamsWithServers = streams.filter(s => s.servers).length;
+    if (!streams.length) diag.notes.push('Althub search returned no items for either query (title not indexed under these queries?)');
+  }
   return { streams };
 }
 
@@ -249,6 +262,19 @@ export default {
       }), { headers: cors });
     }
     const streamMatch = url.pathname.match(/^\/stream\/movie\/(.+)\.json$/);
+    const debugMatch = url.pathname.match(/^\/debug\/movie\/(.+)\.json$/);
+    if (debugMatch) {
+      // No secrets in this output: only booleans, counts and statuses.
+      const diag = { id: decodeURIComponent(debugMatch[1]), hasNntpServer: !!env.NNTP_SERVER, notes: [] };
+      try {
+        const body = await handleStream(env, debugMatch[1], diag);
+        diag.streamsReturned = body.streams.length;
+        return new Response(JSON.stringify(diag, null, 2), { headers: cors });
+      } catch (e) {
+        diag.notes.push('worker threw: ' + String(e && e.message || e));
+        return new Response(JSON.stringify(diag, null, 2), { headers: cors });
+      }
+    }
     if (streamMatch) {
       try {
         const body = await handleStream(env, streamMatch[1]);
