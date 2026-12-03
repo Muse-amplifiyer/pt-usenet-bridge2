@@ -35,18 +35,15 @@
 //   https://<your-worker-name>.<your-subdomain>.workers.dev/manifest.json
 
 const DEFAULT_ALTHUB_URL = 'https://api.althub.co.za/api';
-const BRIDGE_VERSION = '1.6.1'; // shown in /debug/* output so we can prove which code is live
+const BRIDGE_VERSION = '1.7'; // shown in /debug/* output so we can prove which code is live
 const VIDEO_EXTS = ['mkv', 'mp4', 'avi', 'm2ts', 'ts', 'wmv', 'mov'];
 const VIDEO_EXT_RE = /\.(mkv|mp4|avi|m2ts|ts|wmv|mov)$/i;
 
-// v1.6: NZBFinder wants the API key as `api_token=...`, not the standard
-// Newznab `apikey=...` — with `apikey` the request arrives unauthenticated
-// and NZBFinder answers 403 (confirmed 2026-12-02: correct URL with /api
-// and correct key still 403 on both cat=6000 and no-cat tries). Althub and
-// Usenet-Crawler use the standard `apikey`, so pick by hostname.
-function apiKeyParam(baseUrl) {
-  return String(baseUrl || '').includes('nzbfinder.ws') ? 'api_token' : 'apikey';
-}
+// NZBFinder's own docs (nzbfinder.ws/help/api, read 2026-12-02) say the key
+// goes as apikey=... — the third-party wiki claim that NZBFinder wants
+// api_token was WRONG, and v1.6 (api_token) 403'd for exactly that reason:
+// with no recognized apikey the request arrives unauthenticated and
+// NZBFinder answers 403. So: apikey everywhere, for every indexer.
 
 // Parse an NZB document: list its files with their (decoded) names and
 // total segment bytes, in document order. The streaming server picks the
@@ -258,7 +255,7 @@ async function handleStream(env, videoId, diag) {
   if (diag) diag.perQuery = {};
   for (const q of allQueries) {
     try {
-      const url = `${althubUrl}?t=search&q=${encodeURIComponent(q)}&cat=6000&${apiKeyParam(althubUrl)}=${encodeURIComponent(env.ALTHUB_API_KEY)}&limit=50`;
+      const url = `${althubUrl}?t=search&q=${encodeURIComponent(q)}&cat=6000&apikey=${encodeURIComponent(env.ALTHUB_API_KEY)}&limit=50`;
       let res = await cache.match(url);
       if (!res) {
         res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
@@ -353,9 +350,17 @@ export default {
       const q = url.searchParams.get('q') || '';
       const althubUrl = String(env.ALTHUB_URL || DEFAULT_ALTHUB_URL).replace(/\/$/, '');
       const out = { version: BRIDGE_VERSION, q, hasAlthubKey: !!env.ALTHUB_API_KEY, tries: [] };
+      // t=caps needs no credentials (NZBFinder docs) — it tests pure
+      // reachability. caps 200 + search 403 = auth problem (key/param).
+      // caps 403 too = the Worker itself is blocked at the edge, and no
+      // key or parameter name will fix it.
+      try {
+        const c = await fetch(`${althubUrl}?t=caps`, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
+        out.capsStatus = c.status;
+      } catch (e) { out.capsStatus = 'fetch threw: ' + String(e && e.message || e); }
       for (const cat of ['6000', '']) {
         try {
-          const u = `${althubUrl}?t=search&q=${encodeURIComponent(q)}${cat ? '&cat=' + cat : ''}&${apiKeyParam(althubUrl)}=${encodeURIComponent(env.ALTHUB_API_KEY || '')}&limit=10`;
+          const u = `${althubUrl}?t=search&q=${encodeURIComponent(q)}${cat ? '&cat=' + cat : ''}&apikey=${encodeURIComponent(env.ALTHUB_API_KEY || '')}&limit=10`;
           const r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
           const t = await r.text();
           const errTag = t.match(/<error[^>]*>/i);
