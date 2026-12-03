@@ -35,6 +35,7 @@
 //   https://<your-worker-name>.<your-subdomain>.workers.dev/manifest.json
 
 const DEFAULT_ALTHUB_URL = 'https://api.althub.co.za/api';
+const BRIDGE_VERSION = '1.6.1'; // shown in /debug/* output so we can prove which code is live
 const VIDEO_EXTS = ['mkv', 'mp4', 'avi', 'm2ts', 'ts', 'wmv', 'mov'];
 const VIDEO_EXT_RE = /\.(mkv|mp4|avi|m2ts|ts|wmv|mov)$/i;
 
@@ -351,7 +352,7 @@ export default {
       // ?q=HouseHumpers. Output has no secrets (titles only).
       const q = url.searchParams.get('q') || '';
       const althubUrl = String(env.ALTHUB_URL || DEFAULT_ALTHUB_URL).replace(/\/$/, '');
-      const out = { q, hasAlthubKey: !!env.ALTHUB_API_KEY, tries: [] };
+      const out = { version: BRIDGE_VERSION, q, hasAlthubKey: !!env.ALTHUB_API_KEY, tries: [] };
       for (const cat of ['6000', '']) {
         try {
           const u = `${althubUrl}?t=search&q=${encodeURIComponent(q)}${cat ? '&cat=' + cat : ''}&${apiKeyParam(althubUrl)}=${encodeURIComponent(env.ALTHUB_API_KEY || '')}&limit=10`;
@@ -373,7 +374,7 @@ export default {
     }
     if (debugMatch) {
       // No secrets in this output: only booleans, counts and statuses.
-      const diag = { id: decodeURIComponent(debugMatch[1]), hasNntpServer: !!env.NNTP_SERVER, notes: [] };
+      const diag = { version: BRIDGE_VERSION, id: decodeURIComponent(debugMatch[1]), hasNntpServer: !!env.NNTP_SERVER, notes: [] };
       try {
         const body = await handleStream(env, debugMatch[1], diag);
         diag.streamsReturned = body.streams.length;
