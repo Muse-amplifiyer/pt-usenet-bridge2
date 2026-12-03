@@ -35,7 +35,23 @@
 //   https://<your-worker-name>.<your-subdomain>.workers.dev/manifest.json
 
 const DEFAULT_ALTHUB_URL = 'https://api.althub.co.za/api';
-const BRIDGE_VERSION = '1.7'; // shown in /debug/* output so we can prove which code is live
+const BRIDGE_VERSION = '1.7.1'; // shown in /debug/* output so we can prove which code is live
+
+// v1.7.1: NZBFinder 403s the Worker even on t=caps (no credentials
+// required) — the Worker itself is blocked at the edge, not the key.
+// nzbfinder.ws sits behind Cloudflare; Worker egress comes from a shared
+// datacenter pool with a non-browser TLS fingerprint, and a spoofed Chrome
+// UA does not fix that. The docs ask for a UA that represents the
+// application, so send an honest app UA (+ Accept) to NZBFinder instead
+// of the Chrome string. If caps still 403s, the block is IP/TLS-level
+// and the Worker route to NZBFinder is dead (Oracle VPS or back to
+// Usenet-Crawler, which answers the Worker fine).
+function headersFor(url) {
+  if (String(url || '').includes('nzbfinder.ws')) {
+    return { 'User-Agent': 'pt-usenet-bridge/1.7.1', 'Accept': 'application/xml, text/xml, */*' };
+  }
+  return { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' };
+}
 const VIDEO_EXTS = ['mkv', 'mp4', 'avi', 'm2ts', 'ts', 'wmv', 'mov'];
 const VIDEO_EXT_RE = /\.(mkv|mp4|avi|m2ts|ts|wmv|mov)$/i;
 
@@ -94,7 +110,7 @@ async function resolveNzbFile(nzbUrl) {
     } catch { /* cache miss — fetch below */ }
   }
   try {
-    const res = await fetch(nzbUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
+    const res = await fetch(nzbUrl, { headers: headersFor(nzbUrl) });
     if (!res.ok) return null;
     const files = parseNzbFiles(await res.text());
     let best = null;
@@ -258,7 +274,7 @@ async function handleStream(env, videoId, diag) {
       const url = `${althubUrl}?t=search&q=${encodeURIComponent(q)}&cat=6000&apikey=${encodeURIComponent(env.ALTHUB_API_KEY)}&limit=50`;
       let res = await cache.match(url);
       if (!res) {
-        res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
+        res = await fetch(url, { headers: headersFor(url) });
         if (diag) diag.althubStatus = diag.althubStatus || {};
         if (diag) diag.althubStatus[q] = res.status;
         if (res.status === 429) { if (diag) diag.notes.push('Althub returned 429 (rate limited)'); return { streams: [] }; }
@@ -355,13 +371,13 @@ export default {
       // caps 403 too = the Worker itself is blocked at the edge, and no
       // key or parameter name will fix it.
       try {
-        const c = await fetch(`${althubUrl}?t=caps`, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
+        const c = await fetch(`${althubUrl}?t=caps`, { headers: headersFor(althubUrl) });
         out.capsStatus = c.status;
       } catch (e) { out.capsStatus = 'fetch threw: ' + String(e && e.message || e); }
       for (const cat of ['6000', '']) {
         try {
           const u = `${althubUrl}?t=search&q=${encodeURIComponent(q)}${cat ? '&cat=' + cat : ''}&apikey=${encodeURIComponent(env.ALTHUB_API_KEY || '')}&limit=10`;
-          const r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
+          const r = await fetch(u, { headers: headersFor(u) });
           const t = await r.text();
           const errTag = t.match(/<error[^>]*>/i);
           const items = parseNewznabXml(t);
