@@ -20,10 +20,15 @@
 //   PORNTUBE_BASE   — your Porn Tube base URL: everything in your Porn Tube
 //                     manifest URL BEFORE "/manifest.json"
 //                     (starts https://ptube.ers.pw/eyJ...)
-//   NNTP_SERVER     — optional, one server in Stremio form:
+//   NNTP_SERVER     — REQUIRED, one server in Stremio form:
 //                     nntps://user:pass@news.example.com:563/5
-//                     Leave empty if NuVio itself already has your NNTP
-//                     provider configured; the NZB URL still works then.
+//                     NuVio refuses addon NZB streams that carry no
+//                     servers ("the add-on did not provide any Usenet
+//                     servers") — even when NuVio's own Integrations >
+//                     Usenet is configured (beta 4). That integration only
+//                     drives NuVio's own built-in search; it is NOT a
+//                     fallback for streams an addon hands over. The old
+//                     note here saying to leave this empty was wrong.
 //   MAX_RESULTS     — optional, default 5
 //
 // Install in NuVio alongside (not instead of) Porn Tube + AIOStreams:
@@ -32,6 +37,15 @@
 const DEFAULT_ALTHUB_URL = 'https://api.althub.co.za/api';
 const VIDEO_EXTS = ['mkv', 'mp4', 'avi', 'm2ts', 'ts', 'wmv', 'mov'];
 const VIDEO_EXT_RE = /\.(mkv|mp4|avi|m2ts|ts|wmv|mov)$/i;
+
+// v1.6: NZBFinder wants the API key as `api_token=...`, not the standard
+// Newznab `apikey=...` — with `apikey` the request arrives unauthenticated
+// and NZBFinder answers 403 (confirmed 2026-12-02: correct URL with /api
+// and correct key still 403 on both cat=6000 and no-cat tries). Althub and
+// Usenet-Crawler use the standard `apikey`, so pick by hostname.
+function apiKeyParam(baseUrl) {
+  return String(baseUrl || '').includes('nzbfinder.ws') ? 'api_token' : 'apikey';
+}
 
 // Parse an NZB document: list its files with their (decoded) names and
 // total segment bytes, in document order. The streaming server picks the
@@ -61,7 +75,26 @@ function parseNzbFiles(xml) {
 // Largest video file in the NZB, as { index, name, size } — or null if
 // the NZB can't be fetched/parsed. Callers fall back to no fileIdx
 // (largest file) rather than dropping the stream.
+//
+// v1.5: the parsed result is cached 24h in the Worker cache, keyed by
+// nzbUrl. NZBs are immutable, so a re-list / re-click of the same title
+// costs 0 NZB downloads. That matters because every NZB download counts
+// against the indexer's daily NZB cap: on Usenet-Crawler free, the bridge
+// used to re-download up to 5 NZBs on EVERY click (4 in the 2026-11-30
+// debug run), plus 1 more when NuVio fetched the NZB to play — enough to
+// hit the free cap (real-world ~27 API calls/day, NZBs similarly tight)
+// and 429 the play attempt. With the cache, only the first click of a
+// title costs NZB downloads; re-clicks and re-lists are free. It does NOT
+// fix the free cap for fresh titles — one new title still costs up to 5
+// NZB downloads — it just stops the same title burning the cap twice.
 async function resolveNzbFile(nzbUrl) {
+  const cache = (typeof caches !== 'undefined') ? caches.default : null;
+  if (cache) {
+    try {
+      const hit = await cache.match(nzbUrl);
+      if (hit) return await hit.json();
+    } catch { /* cache miss — fetch below */ }
+  }
   try {
     const res = await fetch(nzbUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
     if (!res.ok) return null;
@@ -72,6 +105,11 @@ async function resolveNzbFile(nzbUrl) {
         best = { index: i, name: f.name, size: f.bytes };
       }
     });
+    if (best && cache) {
+      try {
+        await cache.put(nzbUrl, new Response(JSON.stringify(best), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=86400' } }));
+      } catch { /* caching is best-effort; the result is still returned */ }
+    }
     return best;
   } catch { return null; }
 }
@@ -184,7 +222,12 @@ async function handleStream(env, videoId, diag) {
   const servers = env.NNTP_SERVER ? [String(env.NNTP_SERVER).trim()] : undefined;
   const seen = new Set();
   let found = [];
-  // Althub: the verified hard limit is the daily cap (Free: 100 API req/day).
+  // Indexer limits are daily counts, and the live indexer here is
+  // NZBFinder (its URL/key sit in the ALTHUB_URL / ALTHUB_API_KEY
+  // slots — the names are historical). Paid tiers (2026 review):
+  // Basic EUR 10/yr 5,000 API calls, Pro EUR 20/yr 20,000,
+  // Elite EUR 35/yr unlimited; NZB grabs unlimited on paid tiers.
+  // Free is 25 API + 5 NZB/day.
   // A "~1 req / 10 min or risk an IP ban" frequency rule is UNVERIFIED —
   // reviews only say hitting the API too often can get an IP banned for a
   // while. The limits below are cautious insurance either way. So:
@@ -196,8 +239,11 @@ async function handleStream(env, videoId, diag) {
   //   an uncategorised search, and Porn Tube items are all adult anyway
   // - cache Althub responses for 1h in the Worker cache so re-clicks cost 0 hits
   // - on 429, STOP immediately and return empty — retrying makes the ban worse.
-  // Worst case per click is 5 API calls; Premium is unlimited, Free is
-  // 100/day, so ~20 fresh title clicks/day on Free before the cap.
+  // Worst case per fresh click is 5 API calls + up to 5 NZB downloads
+  // (one per stream, to resolve fileIdx — now cached 24h, see
+  // resolveNzbFile — so re-clicks cost 0 NZB downloads). On Crawler free
+  // that is roughly 1 fresh title a day before the cap bites; the search
+  // cache above only covers the API side.
   const cache = caches.default;
   const studio = (queries[0] || '').split(' ')[0] || '';
   const titleTailWords = (queries[queries.length - 1] || '').split(' ').filter(Boolean);
@@ -211,7 +257,7 @@ async function handleStream(env, videoId, diag) {
   if (diag) diag.perQuery = {};
   for (const q of allQueries) {
     try {
-      const url = `${althubUrl}?t=search&q=${encodeURIComponent(q)}&cat=6000&apikey=${encodeURIComponent(env.ALTHUB_API_KEY)}&limit=50`;
+      const url = `${althubUrl}?t=search&q=${encodeURIComponent(q)}&cat=6000&${apiKeyParam(althubUrl)}=${encodeURIComponent(env.ALTHUB_API_KEY)}&limit=50`;
       let res = await cache.match(url);
       if (!res) {
         res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
@@ -308,7 +354,7 @@ export default {
       const out = { q, hasAlthubKey: !!env.ALTHUB_API_KEY, tries: [] };
       for (const cat of ['6000', '']) {
         try {
-          const u = `${althubUrl}?t=search&q=${encodeURIComponent(q)}${cat ? '&cat=' + cat : ''}&apikey=${encodeURIComponent(env.ALTHUB_API_KEY || '')}&limit=10`;
+          const u = `${althubUrl}?t=search&q=${encodeURIComponent(q)}${cat ? '&cat=' + cat : ''}&${apiKeyParam(althubUrl)}=${encodeURIComponent(env.ALTHUB_API_KEY || '')}&limit=10`;
           const r = await fetch(u, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36' } });
           const t = await r.text();
           const errTag = t.match(/<error[^>]*>/i);
@@ -350,4 +396,4 @@ export default {
 };
 
 // Exported for local testing only (not used by Workers).
-export { cleanTitle, parseNewznabXml, parseNzbFiles };
+export { cleanTitle, parseNewznabXml, parseNzbFiles, resolveNzbFile };
